@@ -1,4 +1,4 @@
-const CACHE_NAME = 'repertorios-rl-v3.2515';
+const CACHE_NAME = 'repertorios-rl-v3.2516';
 const AUDIO_CACHE_NAME = 'repertorios-audio-v1';
 const NETWORK_TIMEOUT_MS = 2000;
 const AUDIO_HOST = 'repertorios-r2-api.kevinf652.workers.dev';
