@@ -464,6 +464,7 @@ function blockIfOffline() {
 function updateOnlineStatus(online) {
     const wasOffline = !isOnline;
     isOnline = online;
+    if (online && wasOffline) serverState = 'checking';
     showConnectionStatus();
     if (typeof updateUserUI === 'function') updateUserUI(); // oculta/muestra botones de editar según corresponda
     // Refresca lo que esté visible ahora mismo para que los botones aparezcan/desaparezcan en vivo
@@ -678,6 +679,7 @@ async function loadSongsFromCloud() {
             songsCloudLoadedForUserId = currentUser.id;
             localStorage.setItem('cb_songs_owner', currentUser.id);
             updateSyncStatus('synced');
+            setServerState('ok');
             return [];
         }
 
@@ -717,10 +719,12 @@ async function loadSongsFromCloud() {
         songsCloudLoadedForUserId = currentUser.id;
         localStorage.setItem('cb_songs_owner', currentUser.id);
         updateSyncStatus('synced');
+        setServerState('ok');
         return cloudSongs;
     } catch (e) {
         console.error('Error loading from cloud:', e);
         updateSyncStatus('error');
+        setServerState('error');
         return null;
     }
 }
@@ -848,6 +852,7 @@ async function setupPresenceChannel() {
         })
         .subscribe(async function(status, err) {
             if (status === 'SUBSCRIBED') {
+                setServerState('ok');
     		await channel.track({
        	   	 kind: identity.kind,
         	 username: identity.username || null,
@@ -857,6 +862,7 @@ async function setupPresenceChannel() {
    		});
 	} else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
                 console.warn("Fallo de conexión en canal de presencia. Estado:", status);
+                setServerState('error');
             }
         });
 }
@@ -1052,6 +1058,97 @@ async function verifyCurrentUserRole() {
     } catch (e) { console.error('verifyCurrentUserRole error:', e) }
 }
 
+
+// ============= VERIFICACIÓN REAL DE SESIÓN =============
+// La app es offline-first: mantiene al usuario "dentro" con el dato local aunque la
+// sesión real de Supabase Auth haya vencido. En ese caso las escrituras salían como
+// anónimas y fallaban con "violates row-level security". Estas funciones detectan
+// ese estado, intentan renovar la sesión y, si no se puede, avisan con claridad
+// (sin cerrar la sesión local automáticamente).
+var sessionLostFlag = false;
+
+function isNetworkLikeError(err) {
+    var m = String((err && (err.message || err)) || '').toLowerCase();
+    return m.indexOf('failed to fetch') !== -1 || m.indexOf('networkerror') !== -1 ||
+           m.indexOf('network request failed') !== -1 || m.indexOf('load failed') !== -1 ||
+           m.indexOf('timeout') !== -1 || m.indexOf('timed out') !== -1 || (err && err.name === 'AuthRetryableFetchError');
+}
+
+function showSessionBanner() {
+    sessionLostFlag = true;
+    if (document.getElementById('session-lost-banner')) return;
+    var b = document.createElement('div');
+    b.id = 'session-lost-banner';
+    b.style.cssText = 'position:fixed;left:8px;right:8px;bottom:70px;z-index:9999;background:#7f1d1d;color:#fff;border:1px solid #f87171;border-radius:10px;padding:10px 12px;font-size:.8rem;display:flex;gap:10px;align-items:center;justify-content:space-between;box-shadow:0 4px 16px rgba(0,0,0,.4)';
+    b.innerHTML = '<span>⚠️ Tu sesión con el servidor venció. Puedes seguir viendo, pero tus cambios no se guardarán hasta que inicies sesión de nuevo.</span>' +
+        '<button type="button" style="background:#fff;color:#7f1d1d;border:0;border-radius:8px;padding:6px 10px;font-weight:700;white-space:nowrap" onclick="reloginFromBanner()">Iniciar sesión</button>';
+    document.body.appendChild(b);
+}
+
+function hideSessionBanner() {
+    var wasLost = sessionLostFlag;
+    sessionLostFlag = false;
+    if (wasLost && serverState === 'expired') setServerState('checking');
+    var b = document.getElementById('session-lost-banner');
+    if (b) b.remove();
+}
+
+function reloginFromBanner() {
+    showAuthModal('login');
+    var u = document.getElementById('login-username');
+    if (u && currentUser && currentUser.id) u.value = currentUser.id;
+}
+
+// Devuelve { ok:true } o { ok:false, reason:'offline'|'network'|'expired' }
+async function ensureValidSession(opts) {
+    opts = opts || {};
+    if (!supabaseReady || !supabaseClient) return { ok: false, reason: 'offline' };
+    if (!navigator.onLine) return { ok: false, reason: 'offline' };
+    try {
+        var res = await supabaseClient.auth.getSession();
+        var sess = res && res.data && res.data.session;
+        var nowSec = Math.floor(Date.now() / 1000);
+        if (sess && (!sess.expires_at || sess.expires_at - nowSec > 30)) { hideSessionBanner(); return { ok: true }; }
+        var r = await supabaseClient.auth.refreshSession();
+        if (r && r.data && r.data.session) { hideSessionBanner(); return { ok: true }; }
+        if (r && r.error && isNetworkLikeError(r.error)) { setServerState('error'); return { ok: false, reason: 'network' }; }
+        if (!opts.silent) showSessionBanner();
+        setServerState('expired');
+        return { ok: false, reason: 'expired' };
+    } catch (err) {
+        if (isNetworkLikeError(err)) { setServerState('error'); return { ok: false, reason: 'network' }; }
+        if (!opts.silent) showSessionBanner();
+        setServerState('expired');
+        return { ok: false, reason: 'expired' };
+    }
+}
+
+// Mensaje claro en español para un fallo de sesión
+function sessionProblemMessage(reason) {
+    if (reason === 'offline') return 'No tienes conexión. Conéctate para guardar.';
+    if (reason === 'network') return 'No se pudo comunicar con el servidor (señal débil). Intenta de nuevo en unos segundos.';
+    return 'Tu sesión venció. Cierra sesión e inicia de nuevo para poder guardar.';
+}
+
+// Traduce errores de Supabase/PostgREST/Auth a mensajes entendibles
+function friendlyError(err) {
+    var raw = String((err && (err.message || err)) || '');
+    var m = raw.toLowerCase();
+    var code = err && (err.code || err.error_code);
+    if (m.indexOf('row-level security') !== -1 || m.indexOf('permission denied') !== -1 || code === '42501')
+        return 'No se pudo guardar porque tu sesión no está activa o no tienes permiso. Cierra sesión, inicia de nuevo e inténtalo otra vez.';
+    if (m.indexOf('jwt') !== -1 || m.indexOf('session') !== -1 && m.indexOf('missing') !== -1 || code === 'PGRST301' || code === 'session_not_found')
+        return 'Tu sesión venció. Cierra sesión e inicia de nuevo.';
+    if (code === 'same_password' || m.indexOf('different from the old') !== -1)
+        return 'La contraseña nueva debe ser distinta de la actual.';
+    if (code === 'weak_password' || m.indexOf('weak') !== -1 || m.indexOf('at least') !== -1)
+        return 'La contraseña nueva es muy débil. Usa al menos 6 caracteres, mejor con letras y números.';
+    if (code === 'over_request_rate_limit' || code === 'over_email_send_rate_limit' || (err && err.status === 429) || m.indexOf('rate limit') !== -1 || m.indexOf('too many') !== -1)
+        return 'Demasiados intentos seguidos. Espera unos minutos e inténtalo de nuevo.';
+    if (isNetworkLikeError(err)) return 'Problema de conexión con el servidor. Revisa tu señal e inténtalo de nuevo.';
+    return 'Ocurrió un error inesperado: ' + raw;
+}
+
 function initAuth() {
     const saved = localStorage.getItem('rl_current_user');
     if (saved) {
@@ -1078,7 +1175,9 @@ function initAuth() {
                     // con los datos locales tal cual, sin pedir login de nuevo.
                     supabaseClient.auth.getSession().then(function(res) {
                         if (!res || !res.data || !res.data.session) {
-                            console.warn('No se pudo confirmar la sesión con el servidor (posible señal débil); se mantiene la sesión local sin sincronizar por ahora.');
+                            console.warn('No se pudo confirmar la sesión con el servidor; se mantiene la sesión local, pero se avisa al usuario.');
+                            // Intentar renovar; si no se puede, avisar (sin cerrar sesión local)
+                            ensureValidSession();
                             return;
                         }
                         console.log('User logged in (Auth), loading songs from cloud...');
@@ -1250,6 +1349,7 @@ async function handleLogin(e) {
         // ✅ Actualizar UI ANTES de cualquier otra cosa
         updateUserUI();
         closeAuthModal();
+        hideSessionBanner();
         setupRealtimeSubscriptions();
         setupPresenceChannel();
 
@@ -1420,23 +1520,32 @@ async function handleChangePassword(e) {
         document.getElementById('cp-error').classList.add('show');
         return;
     }
+    var cpErr = document.getElementById('cp-error');
+    var showCpErr = function(msg) { cpErr.textContent = msg; cpErr.classList.add('show'); };
     try {
         const email = usernameToAuthEmail(currentUser.id);
         const { error: verifyError } = await supabaseClient.auth.signInWithPassword({ email: email, password: oldPass });
         if (verifyError) {
-            document.getElementById('cp-error').textContent = 'La contraseña actual es incorrecta';
-            document.getElementById('cp-error').classList.add('show');
+            var vcode = verifyError.code || verifyError.error_code;
+            if (vcode === 'invalid_credentials' || verifyError.status === 400 || /invalid login credentials/i.test(verifyError.message || '')) {
+                showCpErr('La contraseña actual es incorrecta');
+            } else {
+                showCpErr(friendlyError(verifyError));
+            }
             return;
         }
+        // signInWithPassword renueva la sesión; aun así confirmamos que exista
+        const sv = await ensureValidSession();
+        if (!sv.ok) { showCpErr(sessionProblemMessage(sv.reason)); return; }
         const { error: updateError } = await supabaseClient.auth.updateUser({ password: newPass });
         if (updateError) throw updateError;
         document.getElementById('cp-success').textContent = '¡Contraseña actualizada!';
         document.getElementById('cp-success').classList.add('show');
-        document.getElementById('cp-error').classList.remove('show');
+        cpErr.classList.remove('show');
         setTimeout(() => closeChangePasswordModal(), 1500);
     } catch (e) {
-        document.getElementById('cp-error').textContent = 'Error: ' + e.message;
-        document.getElementById('cp-error').classList.add('show');
+        console.warn('Cambio de contraseña falló:', e);
+        showCpErr(friendlyError(e));
     }
 }
 
@@ -1494,6 +1603,16 @@ document.addEventListener('visibilitychange', function() {
         updateLastAccess();
     }
 });
+// Re-verificar la sesión real al volver a la app o al recuperar conexión (máx. 1 vez/min)
+var _lastSessionCheck = 0;
+function recheckSessionSoon() {
+    if (!currentUser || !supabaseReady || !navigator.onLine) return;
+    if (Date.now() - _lastSessionCheck < 60000) return;
+    _lastSessionCheck = Date.now();
+    ensureValidSession();
+}
+document.addEventListener('visibilitychange', function() { if (document.visibilityState === 'visible') recheckSessionSoon(); });
+window.addEventListener('online', recheckSessionSoon);
 // ============= REPERTORIOS FUNCTIONS =============
 // Construye el modelo que usa la interfaz para una canción dentro de un
 // repertorio. Los nombres antiguos (titulo, artista, etc.) se mantienen solo
@@ -1641,8 +1760,10 @@ async function loadRepertorios() {
         });
         save('cb_repertorios', repertorios);
         console.log('Loaded', repertorios.length, 'repertorios');
+        setServerState('ok');
     } catch (err) {
         console.error('Error loading repertorios:', err);
+        setServerState('error');
         // Si ya hay una copia guardada (de una carga anterior), la dejamos tal cual en
         // pantalla en vez de taparla con un mensaje de error — el indicador de arriba
         // ("Sin conexión") ya avisa que no es lo más reciente.
@@ -1653,14 +1774,50 @@ async function loadRepertorios() {
     }
 }
 
+// ============= ESTADO REAL DE CONEXIÓN CON EL SERVIDOR =============
+// "ok" solo si una lectura real a Supabase salió bien (o el canal en vivo quedó
+// suscrito). No hace consultas propias: reutiliza las que la app ya hace.
+var serverState = 'checking';   // checking | ok | error | expired
+var serverOkAt = 0;
+
+function setServerState(state) {
+    // Con la sesión vencida, una lectura pública exitosa NO cuenta como conectado
+    if (state === 'ok' && sessionLostFlag) return;
+    if (state === 'ok') serverOkAt = Date.now();
+    if (serverState === state) { if (state !== 'ok') return; }
+    serverState = state;
+    showConnectionStatus();
+}
+
+function getServerStatusInfo() {
+    if (!isOnline) return { key: 'offline', color: '#f87171', text: 'Sin conexión: viendo la última copia guardada, puede no ser lo más reciente. No podrás guardar cambios hasta reconectar.', short: 'Sin conexión: viendo la última copia guardada' };
+    if (serverState === 'expired') return { key: 'expired', color: '#f87171', text: 'Sesión vencida: inicia sesión de nuevo para guardar cambios.', short: 'Sesión vencida: inicia sesión de nuevo' };
+    if (serverState === 'error') return { key: 'error', color: '#f87171', text: 'Sin respuesta del servidor: viendo la última copia guardada.', short: 'Sin respuesta del servidor: viendo la última copia guardada' };
+    if (serverState === 'ok') return { key: 'ok', color: '#4ade80', text: 'Conectado', short: 'Conectado: datos leídos del servidor' };
+    return { key: 'checking', color: '#a1a1aa', text: 'Conectando…', short: 'Conectando con el servidor…' };
+}
+
+function showServerDotInfo() {
+    var info = getServerStatusInfo();
+    if (typeof showNotification === 'function') showNotification(info.short, info.key === 'ok' ? 'success' : (info.key === 'checking' ? 'info' : 'error'));
+}
+
 function showConnectionStatus() {
+    var info = getServerStatusInfo();
+    // Puntito junto al subtítulo de la Biblioteca
+    var dot = document.getElementById('conn-dot');
+    if (dot) {
+        dot.innerHTML = ' · <span style="color:' + info.color + '">●</span>';
+        dot.title = info.short;
+        dot.setAttribute('aria-label', info.short);
+    }
     const status = document.getElementById('rep-connection-status');
     if (!status) return;
     const onlineBadge = '<span style="color:#a1a1aa;font-size:.65rem">🟢 ' + onlineRegisteredCount + ' en línea</span>';
-    if (isOnline) {
-        status.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center"><span style="color:#4ade80;font-size:.65rem">● Conectado</span>' + onlineBadge + '</div>';
+    if (info.key === 'ok' || info.key === 'checking') {
+        status.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center"><span style="color:' + info.color + ';font-size:.65rem">● ' + info.text + '</span>' + (info.key === 'ok' ? onlineBadge : '') + '</div>';
     } else {
-        status.innerHTML = '<span style="color:#f87171;font-size:.65rem">● Sin conexión: viendo la última copia guardada, puede no ser lo más reciente. No podrás guardar cambios hasta reconectar.</span>';
+        status.innerHTML = '<span style="color:' + info.color + ';font-size:.65rem">● ' + info.text + '</span>';
     }
 }
 

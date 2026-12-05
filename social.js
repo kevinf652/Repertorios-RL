@@ -286,7 +286,7 @@ async function saveActivity(e) {
         showNotification(canAccessSocial() ? 'Actividad agregada' : '¡Gracias! Tu propuesta fue enviada al equipo Social', 'success');
         logActivity('activity_created', { titulo: titulo, fecha: fecha }, 'social_activity', id);
     } catch (err) {
-        alert('Error al guardar: ' + err.message);
+        alert(friendlyError(err));
     }
 }
 
@@ -363,13 +363,15 @@ async function saveMisDatos(e) {
         updated_at: Date.now()
     };
     try {
+        const sv = await ensureValidSession();
+        if (!sv.ok) { alert(sessionProblemMessage(sv.reason)); return; }
         const { error } = await supabaseClient.from('social_profiles').upsert(payload, { onConflict: 'user_id' });
         if (error) throw error;
         showNotification('Tus datos se guardaron', 'success');
         socialUsersCache = null;
         logActivity('social_profile_updated', {}, 'social_profile', currentUser.id);
     } catch (err) {
-        alert('Error al guardar: ' + err.message);
+        alert(friendlyError(err));
     }
 }
 
